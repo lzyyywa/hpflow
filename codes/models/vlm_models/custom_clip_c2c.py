@@ -8,16 +8,36 @@ from einops import rearrange
 import math
 import os
 
+# [新增] 导入双曲流形计算核心
+from utils.hyperbolic_utils import LorentzManifold
+
 _tokenizer = _Tokenizer()
 
 # ==========================================
-# 🔥 [柔性对齐 MSE] (训练期动词专用)
+# 🔥 [双曲柔性对齐 测地线 Loss] (替换原欧氏MSE)
 # ==========================================
-def flexible_mse_loss(pred_seq, true_seq, temp=0.1):
-    dist_matrix = torch.cdist(pred_seq, true_seq)
-    align_weights = F.softmax(-dist_matrix / temp, dim=-1)
-    aligned_true_seq = torch.bmm(align_weights, true_seq)
-    return F.mse_loss(pred_seq, aligned_true_seq.detach())
+def flexible_hyperbolic_loss(pred_seq_hyper, true_seq_hyper, manifold, temp=0.1):
+    # 1. 扩维准备计算距离矩阵
+    pred_exp = pred_seq_hyper.unsqueeze(2) # [B, 8, 1, D+1]
+    true_exp = true_seq_hyper.unsqueeze(1) # [B, 1, 8, D+1]
+    
+    # 2. 计算洛伦兹内积与黎曼距离平方 [B, 8, 8]
+    prod = pred_exp * true_exp
+    prod[..., 0] = -prod[..., 0]
+    inner_prod = torch.sum(prod, dim=-1)
+    theta = torch.clamp(-inner_prod, min=1.0 + manifold.eps)
+    dist_matrix = torch.acosh(theta) ** 2 
+    
+    # 3. Softmax 软对齐权重
+    align_weights = F.softmax(-dist_matrix / temp, dim=-1) # [B, 8, 8]
+    
+    # 4. 降维打击：将双曲预测和目标统一拉回原点切空间 (欧氏空间)
+    pred_euclid = manifold.log_map_O_to_euclidean(pred_seq_hyper) # [B, 8, D]
+    true_euclid = manifold.log_map_O_to_euclidean(true_seq_hyper) # [B, 8, D]
+    
+    # 5. 在标准的欧氏切空间中执行加权 MSE
+    aligned_true_euclid = torch.bmm(align_weights, true_euclid)
+    return F.mse_loss(pred_euclid, aligned_true_euclid.detach())
 
 # ==========================================
 # 时序流匹配专用网络
@@ -205,6 +225,12 @@ class CustomCLIP(nn.Module):
 
         self.use_flow = getattr(cfg, 'use_flow', False)
         if self.use_flow:
+            # ================= [新增: 双曲引擎与超参] =================
+            self.manifold = LorentzManifold(eps=1e-5)
+            self.scale_text = getattr(cfg, 'scale_text', 0.5)     # 文本锚定在原点附近
+            self.scale_visual = getattr(cfg, 'scale_visual', 2.0) # 视觉推向边界
+            # ==========================================================
+
             self.flow_v_proj = nn.Linear(cfg.emb_dim, cfg.feat_dim)
             self.flow_o_proj = nn.Linear(cfg.emb_dim, cfg.feat_dim)
             self.flow_c_proj = nn.Linear(cfg.feat_dim, cfg.feat_dim)
@@ -293,90 +319,105 @@ class CustomCLIP(nn.Module):
             p_pair_v = p_o_con_v * logits_v_base.unsqueeze(-1)
 
             if self.training:
-                v_feat_seq_d = v_feat_seq_300.detach()
-                o_feat_d = o_feat.detach()
-                vid_feat_d = vid_feat_raw.detach()
-                raw_v_text_d = raw_verb_text_features.detach()
-                raw_o_text_d = raw_obj_text_features.detach()
+                # ====== 1. 基础欧氏特征提取 (保持不变) ======
+                v_feat_seq_d, o_feat_d, vid_feat_d = v_feat_seq_300.detach(), o_feat.detach(), vid_feat_raw.detach()
+                raw_v_text_d, raw_o_text_d = raw_verb_text_features.detach(), raw_obj_text_features.detach()
 
-                x0_v_flow_seq = F.normalize(self.flow_v_proj(v_feat_seq_d), dim=-1)
-                x0_o_flow = F.normalize(self.flow_o_proj(o_feat_d), dim=-1)
-                x0_c_flow = F.normalize(self.flow_c_proj(vid_feat_d), dim=-1)
+                e_x0_v = F.normalize(self.flow_v_proj(v_feat_seq_d), dim=-1)
+                e_x0_o = F.normalize(self.flow_o_proj(o_feat_d), dim=-1)
+                e_x0_c = F.normalize(self.flow_c_proj(vid_feat_d), dim=-1)
 
-                e_v = F.normalize(raw_v_text_d, dim=-1)
-                e_o = F.normalize(raw_o_text_d, dim=-1)
+                e_v, e_o = F.normalize(raw_v_text_d, dim=-1), F.normalize(raw_o_text_d, dim=-1)
+                e_tgt_v_seq = F.normalize(self.verb_pure_traj[verb_labels].to(device), dim=-1)
+                e_tgt_o_pt = e_o[obj_labels]
 
-                # 🔥 动词依然有 8 帧参考轨迹 (集到集)
-                target_v_seq = F.normalize(self.verb_pure_traj[verb_labels].to(device), dim=-1)
-                # 🔥 物品是单点参考特征 (点到点)
-                target_o_point = e_o[obj_labels]
+                # ====== 2. 【核心】双曲向心初始化 (Centripetal Alignment) ======
+                x0_v_hyper = self.manifold.exp_map_O_from_euclidean(e_x0_v * self.scale_visual)
+                x0_o_hyper = self.manifold.exp_map_O_from_euclidean(e_x0_o * self.scale_visual)
+                x0_c_hyper = self.manifold.exp_map_O_from_euclidean(e_x0_c * self.scale_visual)
 
+                tgt_v_hyper = self.manifold.exp_map_O_from_euclidean(e_tgt_v_seq * self.scale_text)
+                tgt_o_hyper = self.manifold.exp_map_O_from_euclidean(e_tgt_o_pt * self.scale_text)
+
+                # ====== 3. 双曲流形上的时序演化 (中间状态采样) ======
                 t = torch.rand(B, 1, device=device)
                 t_seq = t.unsqueeze(-1)
-
-                x0_c_flow_seq = x0_c_flow.unsqueeze(1).expand(-1, 8, -1)
-
-                xt_v_seq = (1 - t_seq) * x0_v_flow_seq + t_seq * target_v_seq
-                xt_o_point = (1 - t) * x0_o_flow + t * target_o_point
-
-                pred_v_v_t_seq = self.v_flow(xt_v_seq, t)
-                pred_v_o_t_point = self.o_flow(xt_o_point, t)
-
-                pred_v_v_t_pt = torch.sum(attn_weights.detach() * pred_v_v_t_seq, dim=1)
                 
-                pred_a, pred_b = self.composer(pred_v_v_t_pt, pred_v_o_t_point)
-                
-                pred_v_c_seq = pred_a.unsqueeze(2) * pred_v_v_t_seq + pred_b.unsqueeze(2) * pred_v_o_t_point.unsqueeze(1).expand(-1, 8, -1)
+                # 为保证几何合法性，利用原点欧氏切空间插值后投射回双曲流形
+                xt_v_euclid = (1 - t_seq) * (e_x0_v * self.scale_visual) + t_seq * (e_tgt_v_seq * self.scale_text)
+                xt_o_euclid = (1 - t) * (e_x0_o * self.scale_visual) + t * (e_tgt_o_pt * self.scale_text)
+                xt_v_hyper = self.manifold.exp_map_O_from_euclidean(xt_v_euclid)
+                xt_o_hyper = self.manifold.exp_map_O_from_euclidean(xt_o_euclid)
 
+                # ====== 4. 网络预测：接收空间特征，输出切线速度 ======
+                # 丢弃第0维时间维，将空间特征喂给原有的欧氏网络
+                pred_v_euclid_seq = self.v_flow(xt_v_hyper[..., 1:], t)
+                pred_o_euclid_pt = self.o_flow(xt_o_hyper[..., 1:], t)
+
+                # 补零升维 -> 正交投影到流形当前点 xt 的切空间
+                v_zeros = torch.zeros((*pred_v_euclid_seq.shape[:-1], 1), device=device)
+                o_zeros = torch.zeros((*pred_o_euclid_pt.shape[:-1], 1), device=device)
+                v_tangent_seq = self.manifold.proj_tangent(xt_v_hyper, torch.cat([v_zeros, pred_v_euclid_seq], dim=-1))
+                o_tangent_pt = self.manifold.proj_tangent(xt_o_hyper, torch.cat([o_zeros, pred_o_euclid_pt], dim=-1))
+
+                # 指数映射：沿着切线走一小步，得到预测的下一个流形状态
+                pred_next_v_hyper = self.manifold.exp_map_x(xt_v_hyper, v_tangent_seq)
+                pred_next_o_hyper = self.manifold.exp_map_x(xt_o_hyper, o_tangent_pt)
+
+                # ====== 5. t=0 时的推演与 Composer 桥接 (解决局部性难题) ======
                 t_zero = torch.zeros(B, 1, device=device)
-                pred_v_v_0_seq = self.v_flow(x0_v_flow_seq, t_zero)
+                pred_v0_euclid_seq = self.v_flow(x0_v_hyper[..., 1:], t_zero)
+                pred_o0_euclid_pt = self.o_flow(x0_o_hyper[..., 1:], t_zero)
+
+                # Attention聚合 (此时的 v0 还在局部欧氏特征内，聚合合法！)
+                pred_v0_euclid_pt = torch.sum(attn_weights.detach() * pred_v0_euclid_seq, dim=1)
+
+                # 【核心桥接】直接将欧氏速度丢给 Composer 获取融合系数
+                pred_a, pred_b = self.composer(pred_v0_euclid_pt, pred_o0_euclid_pt)
+                pred_c0_euclid_pt = pred_a * pred_v0_euclid_pt + pred_b * pred_o0_euclid_pt
+
+                # 升维 -> 投影到全局特征 x0_c 的切空间 -> 推演终点
+                c_zeros = torch.zeros((*pred_c0_euclid_pt.shape[:-1], 1), device=device)
+                c_tangent_pt = self.manifold.proj_tangent(x0_c_hyper, torch.cat([c_zeros, pred_c0_euclid_pt], dim=-1))
+                pred_x1_c_hyper = self.manifold.exp_map_x(x0_c_hyper, c_tangent_pt)
+
+                # ====== 6. Loss 计算 (Path-Decoupled Objective) ======
+                # 构造真实的 Next Step (原点切空间平移近似)
+                true_next_v_euclid = xt_v_euclid + (e_tgt_v_seq * self.scale_text - e_x0_v * self.scale_visual)
+                true_next_o_euclid = xt_o_euclid + (e_tgt_o_pt * self.scale_text - e_x0_o * self.scale_visual)
+                true_next_v_hyper = self.manifold.exp_map_O_from_euclidean(true_next_v_euclid)
+                true_next_o_hyper = self.manifold.exp_map_O_from_euclidean(true_next_o_euclid)
+
+                # 动词 8 帧：调用刚才新写的双曲柔性对齐 MSE
+                loss_mse_v = flexible_hyperbolic_loss(pred_next_v_hyper, true_next_v_hyper, self.manifold)
                 
-                pred_v_v_0 = torch.sum(attn_weights * pred_v_v_0_seq, dim=1)
-                pred_v_o_0 = self.o_flow(x0_o_flow, t_zero)
-
-                a_0, b_0 = self.composer(pred_v_v_0, pred_v_o_0)
-                pred_v_c_0 = a_0 * pred_v_v_0 + b_0 * pred_v_o_0
-                pred_x1_c_0 = x0_c_flow + 1.0 * pred_v_c_0
-
-                logits_c, logits_v_flow, logits_o_flow, logits_c_flow = None, None, None, None
-
-                if pairs is not None:
-                    train_v_inds, train_o_inds = pairs[:, 0], pairs[:, 1]
-                    logits_c = p_pair_o[:, train_v_inds, train_o_inds] + p_pair_v[:, train_v_inds, train_o_inds]
-                    logits_v_flow = F.normalize(x0_v_flow_seq.mean(1) + pred_v_v_0, dim=-1) @ e_v.t()
-                    logits_o_flow = F.normalize(x0_o_flow + pred_v_o_0, dim=-1) @ e_o.t()
-                    train_pair_text_features_raw = e_v[train_v_inds] + e_o[train_o_inds]
-                    logits_c_flow = F.normalize(pred_x1_c_0, dim=-1) @ F.normalize(train_pair_text_features_raw, dim=-1).t()
-
-                # ==========================================
-                # 🔥 动词执行 8 帧柔性 MSE，物品单点 MSE
-                # ==========================================
-                true_v_v_seq = target_v_seq - x0_v_flow_seq.detach()
-                loss_mse_v = flexible_mse_loss(pred_v_v_t_seq, true_v_v_seq)
-
-                true_v_o_point = target_o_point - x0_o_flow.detach()
-                loss_mse_o = F.mse_loss(pred_v_o_t_point, true_v_o_point) 
-
-                # 💡 为了让外面的 train_models 不报错，返回一个 0.0 给原本组合序列 MSE 的位置
+                # 物品 1 帧：直接计算两点的黎曼距离平方
+                loss_mse_o = self.manifold.sq_dist(pred_next_o_hyper, true_next_o_hyper).mean()
                 loss_mse_c = torch.tensor(0.0, device=device, requires_grad=True)
 
-                # 🔥 组合完全回归 “点到点”：推演终点预测直接对齐组合纯净文本
-                target_x1_c = F.normalize(e_v[verb_labels] + e_o[obj_labels], dim=-1)
-                pred_x1_c_0_norm = F.normalize(pred_x1_c_0, dim=-1)
-                loss_endpoint_mse = F.mse_loss(pred_x1_c_0_norm, target_x1_c.detach())
+                # 组合终点：强行将组合推演终点锚定在双曲流形的文本区
+                e_tgt_c = F.normalize(e_v[verb_labels] + e_o[obj_labels], dim=-1)
+                tgt_c_hyper = self.manifold.exp_map_O_from_euclidean(e_tgt_c * self.scale_text)
+                loss_endpoint_mse = self.manifold.sq_dist(pred_x1_c_hyper, tgt_c_hyper).mean()
+
+                # ---- 构造 return dict (为了不破坏上层 train.py) ----
+                logits_c = p_pair_o[:, pairs[:, 0], pairs[:, 1]] + p_pair_v[:, pairs[:, 0], pairs[:, 1]] if pairs is not None else None
+                logits_v_flow = F.normalize(e_x0_v.mean(1) + pred_v0_euclid_pt, dim=-1) @ e_v.t() if pairs is not None else None
+                logits_o_flow = F.normalize(e_x0_o + pred_o0_euclid_pt, dim=-1) @ e_o.t() if pairs is not None else None
+                logits_c_flow = F.normalize(e_x0_c + pred_c0_euclid_pt, dim=-1) @ F.normalize(e_tgt_c, dim=-1).t() if pairs is not None else None
 
                 return {
                     "logits_v": logits_v_base, "logits_o": logits_o_base, "logits_c": logits_c,
                     "logits_v_flow": logits_v_flow, "logits_o_flow": logits_o_flow, "logits_c_flow": logits_c_flow,
                     "loss_soft_align_v": loss_mse_v,
                     "loss_soft_align_o": loss_mse_o,
-                    "loss_soft_align_c": loss_mse_c, # 这里喂出去 0.0 避免报错
+                    "loss_soft_align_c": loss_mse_c, 
                     "loss_endpoint_mse": loss_endpoint_mse,
-                    "pred_v_v_seq": pred_v_v_t_seq, "pred_v_c_seq": pred_v_c_seq,
-                    "true_v_v_seq": true_v_v_seq, "true_v_c_seq": None, # 不再需要返回
-                    "pred_v_o": pred_v_o_t_point, "true_v_o": true_v_o_point,
-                    "pred_a": pred_a, "pred_b": pred_b, "raw_v_v_0": pred_v_v_0, "raw_v_o_0": pred_v_o_0,
-                    "true_v_c": target_x1_c - x0_c_flow.detach(), "pred_x1_c_0": pred_x1_c_0, "target_x1_c": target_x1_c,
+                    "pred_v_v_seq": None, "pred_v_c_seq": None, # 不再需要可视化
+                    "true_v_v_seq": None, "true_v_c_seq": None, 
+                    "pred_v_o": None, "true_v_o": None,
+                    "pred_a": pred_a, "pred_b": pred_b, "raw_v_v_0": pred_v0_euclid_pt, "raw_v_o_0": pred_o0_euclid_pt,
+                    "true_v_c": None, "pred_x1_c_0": e_x0_c + pred_c0_euclid_pt, "target_x1_c": e_tgt_c,
                     "logit_scale": self.logit_scale
                 }
 
